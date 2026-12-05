@@ -3736,11 +3736,19 @@ static bool map_needs_vmlinux_btf(struct bpf_map *map)
 	return bpf_map__is_struct_ops(map);
 }
 
-static bool obj_needs_vmlinux_btf(const struct bpf_object *obj)
+/* Whether the object needs kernel BTF. *optional is set when the only users
+ * of kernel BTF are weak typed ksyms. A kernel without BTF has no kfunc and
+ * no typed variable to offer, so such ksyms are left unresolved there, the
+ * same as on a kernel that has BTF but lacks the symbol.
+ */
+static bool obj_needs_vmlinux_btf(const struct bpf_object *obj, bool *optional)
 {
 	struct bpf_program *prog;
 	struct bpf_map *map;
+	bool weak_ksyms = false;
 	int i;
+
+	*optional = false;
 
 	/* CO-RE relocations need kernel BTF, only when btf_custom_path
 	 * is not specified
@@ -3753,8 +3761,11 @@ static bool obj_needs_vmlinux_btf(const struct bpf_object *obj)
 		const struct extern_desc *ext;
 
 		ext = &obj->externs[i];
-		if (ext->type == EXT_KSYM && ext->ksym.type_id)
+		if (ext->type != EXT_KSYM || !ext->ksym.type_id)
+			continue;
+		if (!ext->is_weak)
 			return true;
+		weak_ksyms = true;
 	}
 
 	bpf_object__for_each_program(prog, obj) {
@@ -3769,25 +3780,32 @@ static bool obj_needs_vmlinux_btf(const struct bpf_object *obj)
 			return true;
 	}
 
-	return false;
+	*optional = weak_ksyms;
+	return weak_ksyms;
 }
 
 static int bpf_object__load_vmlinux_btf(struct bpf_object *obj, bool force)
 {
+	bool optional = false;
 	int err;
 
 	/* btf_vmlinux could be loaded earlier */
 	if (obj->btf_vmlinux || obj->gen_loader)
 		return 0;
 
-	if (!force && !obj_needs_vmlinux_btf(obj))
+	if (!force && !obj_needs_vmlinux_btf(obj, &optional))
 		return 0;
 
 	obj->btf_vmlinux = btf__load_vmlinux_btf();
 	err = libbpf_get_error(obj->btf_vmlinux);
 	if (err) {
-		pr_warn("Error loading vmlinux BTF: %s\n", errstr(err));
 		obj->btf_vmlinux = NULL;
+		if (optional) {
+			pr_info("no vmlinux BTF (%s), weak typed ksyms are left unresolved\n",
+				errstr(err));
+			return 0;
+		}
+		pr_warn("Error loading vmlinux BTF: %s\n", errstr(err));
 		return err;
 	}
 	return 0;
@@ -9810,6 +9828,12 @@ static int find_ksym_btf_id(struct bpf_object *obj, const char *ksym_name,
 	struct module_btf *mod_btf;
 	struct btf *btf;
 	int i, id, err;
+
+	/* Without vmlinux BTF there are no module BTFs either: they are
+	 * split BTFs on top of it.
+	 */
+	if (!obj->btf_vmlinux)
+		return -ESRCH;
 
 	btf = obj->btf_vmlinux;
 	mod_btf = NULL;
